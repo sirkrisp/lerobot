@@ -13,6 +13,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
+import logging
+import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +48,144 @@ from .utils import (
     DatasetInfo,
     serialize_dict,
 )
+
+TRANSACTION_STAGING_DIR = ".lerobot-staging"
+TRANSACTION_MANIFEST = "manifest.json"
+logger = logging.getLogger(__name__)
+
+
+def _fsync_path(path: Path) -> None:
+    with path.open("rb") as file:
+        os.fsync(file.fileno())
+
+
+def _fsync_directory(path: Path) -> None:
+    directory_fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def episode_staging_dir(root: Path, episode_index: int) -> Path:
+    return root / TRANSACTION_STAGING_DIR / f"episode-{episode_index:06d}"
+
+
+def _record_transaction_replacement(
+    staged_path: Path, final_path: Path, transaction_dir: Path
+) -> None:
+    """Journal a replacement before publishing it so an uncommitted episode can roll back."""
+    root = transaction_dir.parent.parent
+    try:
+        final_relative = final_path.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"Transactional destination must be below dataset root: {final_path}") from exc
+
+    manifest_path = transaction_dir / TRANSACTION_MANIFEST
+    manifest = load_json(manifest_path) if manifest_path.exists() else {"replacements": []}
+    replacement_index = len(manifest["replacements"])
+    backup_relative = None
+    if final_path.exists():
+        backup_relative = Path("backups") / f"{replacement_index:03d}-{final_path.name}"
+        backup_path = transaction_dir / backup_relative
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(final_path, backup_path)
+        except OSError:
+            shutil.copy2(final_path, backup_path)
+        _fsync_path(backup_path)
+
+    manifest["replacements"].append(
+        {
+            "final_path": str(final_relative),
+            "backup_path": str(backup_relative) if backup_relative is not None else None,
+        }
+    )
+    write_json(manifest, manifest_path)
+
+
+def commit_staged_file(
+    staged_path: Path, final_path: Path, transaction_dir: Path | None = None
+) -> None:
+    """Durably publish one validated file with a same-filesystem atomic rename."""
+    _fsync_path(staged_path)
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    if transaction_dir is not None:
+        _record_transaction_replacement(staged_path, final_path, transaction_dir)
+    os.replace(staged_path, final_path)
+    _fsync_directory(final_path.parent)
+
+
+def write_parquet_transactionally(
+    table: pa.Table,
+    final_path: Path,
+    transaction_dir: Path,
+    staging_label: str,
+    *,
+    append: bool = False,
+) -> None:
+    """Write, close, validate, and atomically publish a complete parquet shard."""
+    if append and final_path.exists():
+        existing_table = pq.read_table(final_path)
+        if not existing_table.schema.equals(table.schema):
+            raise RuntimeError(f"Cannot append incompatible parquet schema to {final_path}")
+        table = pa.concat_tables([existing_table, table])
+
+    staged_path = transaction_dir / "new" / staging_label / final_path.parent.name / final_path.name
+    staged_path.parent.mkdir(parents=True, exist_ok=True)
+    if "episode_index" in table.column_names:
+        # Same layout as the recording writer: one row group per episode.
+        write_table_one_row_group_per_episode(table, staged_path)
+    else:
+        pq.write_table(table, staged_path, compression="snappy", use_dictionary=True)
+    parquet_file = pq.ParquetFile(staged_path)
+    if parquet_file.metadata.num_rows != table.num_rows or not parquet_file.schema_arrow.equals(table.schema):
+        raise RuntimeError(f"Staged parquet validation failed for {staged_path}")
+    commit_staged_file(staged_path, final_path, transaction_dir)
+
+
+def recover_transaction_staging(root: Path, committed_episode_indices: set[int]) -> None:
+    """Keep committed transactions and roll back files from incomplete episodes."""
+    staging_root = root / TRANSACTION_STAGING_DIR
+    if not staging_root.exists():
+        return
+
+    for transaction_dir in sorted(staging_root.glob("episode-*")):
+        try:
+            episode_index = int(transaction_dir.name.removeprefix("episode-"))
+        except ValueError:
+            logger.warning("Removing unrecognized transactional staging directory %s", transaction_dir)
+            shutil.rmtree(transaction_dir)
+            continue
+
+        manifest_path = transaction_dir / TRANSACTION_MANIFEST
+        if episode_index in committed_episode_indices or not manifest_path.exists():
+            shutil.rmtree(transaction_dir)
+            continue
+
+        manifest = load_json(manifest_path)
+        logger.warning("Rolling back incomplete transactional episode %s", episode_index)
+        for replacement in reversed(manifest["replacements"]):
+            final_path = root / replacement["final_path"]
+            backup_relative = replacement["backup_path"]
+            if backup_relative is None:
+                final_path.unlink(missing_ok=True)
+                if final_path.parent.exists():
+                    _fsync_directory(final_path.parent)
+                continue
+
+            backup_path = transaction_dir / backup_relative
+            if not backup_path.exists():
+                raise RuntimeError(f"Missing transactional backup required to restore {final_path}")
+            restore_path = transaction_dir / "restore" / replacement["final_path"]
+            restore_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(backup_path, restore_path)
+            commit_staged_file(restore_path, final_path)
+
+        shutil.rmtree(transaction_dir)
+
+    with contextlib.suppress(OSError):
+        staging_root.rmdir()
 
 
 def get_parquet_file_size_in_mb(parquet_path: str | Path) -> float:
@@ -179,7 +321,10 @@ def load_stats(local_dir: Path) -> dict[str, dict[str, np.ndarray]] | None:
 def write_tasks(tasks: pandas.DataFrame, local_dir: Path) -> None:
     path = local_dir / DEFAULT_TASKS_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
-    tasks.to_parquet(path)
+    staged_path = path.with_name(f".{path.name}.tmp")
+    tasks.to_parquet(staged_path)
+    pq.ParquetFile(staged_path)
+    commit_staged_file(staged_path, path)
 
 
 def load_tasks(local_dir: Path) -> pandas.DataFrame:

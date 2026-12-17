@@ -839,6 +839,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         data_files_size_in_mb: int | None = None,
         *,
         subfolder: str | None = None,
+        transactional_writes: bool = False,
     ) -> "LeRobotDataset":
         """Create a new LeRobotDataset from scratch for recording data.
 
@@ -900,6 +901,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             video_files_size_in_mb=video_files_size_in_mb,
             data_files_size_in_mb=data_files_size_in_mb,
             subfolder=subfolder,
+            transactional_writes=transactional_writes,
         )
         obj.repo_id = obj.meta.repo_id
         obj._requested_root = obj.meta._requested_root
@@ -937,6 +939,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             encoder_threads=encoder_threads,
             batch_encoding_size=batch_encoding_size,
             streaming_encoder=streaming_enc,
+            transactional_writes=transactional_writes,
         )
 
         if image_writer_processes or image_writer_threads:
@@ -967,6 +970,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         *,
         token: str | bool | None = None,
         subfolder: str | None = None,
+        transactional_writes: bool = False,
     ) -> "LeRobotDataset":
         """Resume recording on an existing dataset.
 
@@ -1040,6 +1044,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             force_cache_sync=force_cache_sync,
             token=token,
             subfolder=subfolder,
+            transactional_writes=transactional_writes,
         )
 
         obj._encoder_threads = encoder_threads
@@ -1069,6 +1074,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             batch_encoding_size=batch_encoding_size,
             streaming_encoder=streaming_enc,
             initial_frames=obj.meta.total_frames,
+            transactional_writes=transactional_writes,
         )
 
         if image_writer_processes or image_writer_threads:

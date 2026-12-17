@@ -19,6 +19,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pyarrow.parquet as pq
 import pytest
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
@@ -496,6 +497,42 @@ def test_finalize_flushes_buffered_metadata(tmp_path):
     assert episodes_dir.exists()
     parquet_files = list(episodes_dir.rglob("*.parquet"))
     assert len(parquet_files) > 0
+
+
+def test_flush_metadata_allows_missing_episode_statistics(tmp_path):
+    """A missing camera statistic is stored as null without shortening its column."""
+    root = tmp_path / "missing_stats_ds"
+    meta = LeRobotDatasetMetadata.create(
+        repo_id="test/missing-stats",
+        fps=DEFAULT_FPS,
+        features=VIDEO_FEATURES,
+        root=root,
+        use_videos=True,
+        metadata_buffer_size=2,
+    )
+    meta.save_episode_tasks(["Task 1"])
+    complete_stats = _make_dummy_stats(meta.features)
+    incomplete_stats = {
+        key: value
+        for key, value in complete_stats.items()
+        if key != "observation.images.laptop"
+    }
+
+    meta.save_episode(0, 5, ["Task 1"], complete_stats, {})
+    meta.save_episode(1, 5, ["Task 1"], complete_stats, {})
+    # Put the incomplete row first in a later flush to verify that the existing
+    # writer schema supplies both column order and null types.
+    meta.save_episode(2, 5, ["Task 1"], incomplete_stats, {})
+    meta.save_episode(3, 5, ["Task 1"], complete_stats, {})
+    meta.finalize()
+
+    table = pq.read_table(next((root / "meta" / "episodes").rglob("*.parquet")))
+    camera_min = table["stats/observation.images.laptop/min"].to_pylist()
+    assert table.num_rows == 4
+    assert camera_min[0] is not None
+    assert camera_min[1] is not None
+    assert camera_min[2] is None
+    assert camera_min[3] is not None
 
 
 # ── Tools accessor ───────────────────────────────────────────────────

@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pyarrow.parquet as pq
 import pytest
 import torch
 from PIL import Image
@@ -306,3 +307,133 @@ def test_finalize_then_read_roundtrip(tmp_path):
     for i in range(5):
         item = dataset[i]
         assert torch.allclose(item["state"], known_states[i], atol=1e-5)
+
+
+def test_transactional_writes_publish_valid_packed_parquet_files(tmp_path):
+    root = tmp_path / "transactional"
+    dataset = LeRobotDataset.create(
+        repo_id=DUMMY_REPO_ID,
+        fps=DEFAULT_FPS,
+        features=SIMPLE_FEATURES,
+        root=root,
+        transactional_writes=True,
+    )
+
+    for episode_length in (2, 3, 4):
+        for _ in range(episode_length):
+            dataset.add_frame(_make_frame(SIMPLE_FEATURES))
+        dataset.save_episode()
+
+    data_files = sorted((root / "data").rglob("*.parquet"))
+    metadata_files = sorted((root / "meta" / "episodes").rglob("*.parquet"))
+    assert len(data_files) == 1
+    assert len(metadata_files) == 1
+    assert pq.ParquetFile(data_files[0]).metadata.num_rows == 9
+    assert pq.ParquetFile(metadata_files[0]).metadata.num_rows == 3
+    assert not (root / ".lerobot-staging").exists()
+
+
+def test_transactional_resume_replaces_orphan_without_touching_committed_episode(tmp_path):
+    root = tmp_path / "transactional_resume"
+    dataset = LeRobotDataset.create(
+        repo_id=DUMMY_REPO_ID,
+        fps=DEFAULT_FPS,
+        features=SIMPLE_FEATURES,
+        root=root,
+        transactional_writes=True,
+    )
+    for _ in range(2):
+        dataset.add_frame(_make_frame(SIMPLE_FEATURES))
+    dataset.save_episode()
+    dataset.finalize()
+    committed_path = root / "data" / "chunk-000" / "file-000.parquet"
+    committed_bytes = committed_path.read_bytes()
+
+    interrupted = LeRobotDataset.resume(DUMMY_REPO_ID, root=root, transactional_writes=True)
+    for _ in range(3):
+        interrupted.add_frame(_make_frame(SIMPLE_FEATURES))
+    with (
+        patch.object(interrupted.meta, "save_episode", side_effect=RuntimeError("injected failure")),
+        pytest.raises(RuntimeError, match="injected failure"),
+    ):
+        interrupted.save_episode()
+    interrupted.finalize()
+
+    orphan_path = root / "data" / "chunk-000" / "file-001.parquet"
+    assert pq.ParquetFile(orphan_path).metadata.num_rows == 3
+    assert committed_path.read_bytes() == committed_bytes
+
+    resumed = LeRobotDataset.resume(DUMMY_REPO_ID, root=root, transactional_writes=True)
+    for _ in range(4):
+        resumed.add_frame(_make_frame(SIMPLE_FEATURES))
+    resumed.save_episode()
+    resumed.finalize()
+
+    assert pq.ParquetFile(orphan_path).metadata.num_rows == 4
+    assert committed_path.read_bytes() == committed_bytes
+    metadata_files = sorted((root / "meta" / "episodes").rglob("*.parquet"))
+    assert len(metadata_files) == 2
+
+
+def test_transactional_resume_rolls_back_uncommitted_append_to_packed_file(tmp_path):
+    root = tmp_path / "transactional_append_rollback"
+    dataset = LeRobotDataset.create(
+        repo_id=DUMMY_REPO_ID,
+        fps=DEFAULT_FPS,
+        features=SIMPLE_FEATURES,
+        root=root,
+        transactional_writes=True,
+    )
+    for _ in range(2):
+        dataset.add_frame(_make_frame(SIMPLE_FEATURES))
+    dataset.save_episode()
+    committed_path = root / "data" / "chunk-000" / "file-000.parquet"
+    committed_bytes = committed_path.read_bytes()
+
+    for _ in range(3):
+        dataset.add_frame(_make_frame(SIMPLE_FEATURES))
+    with (
+        patch.object(dataset.meta, "save_episode", side_effect=RuntimeError("injected failure")),
+        pytest.raises(RuntimeError, match="injected failure"),
+    ):
+        dataset.save_episode()
+    dataset.finalize()
+
+    assert pq.ParquetFile(committed_path).metadata.num_rows == 5
+    resumed = LeRobotDataset.resume(DUMMY_REPO_ID, root=root, transactional_writes=True)
+    try:
+        assert committed_path.read_bytes() == committed_bytes
+        assert pq.ParquetFile(committed_path).metadata.num_rows == 2
+        assert not (root / ".lerobot-staging").exists()
+    finally:
+        resumed.finalize()
+
+
+def test_transactional_resume_recovers_metadata_committed_before_info(tmp_path):
+    root = tmp_path / "transactional_counter_recovery"
+    dataset = LeRobotDataset.create(
+        repo_id=DUMMY_REPO_ID,
+        fps=DEFAULT_FPS,
+        features=SIMPLE_FEATURES,
+        root=root,
+        transactional_writes=True,
+    )
+    for _ in range(3):
+        dataset.add_frame(_make_frame(SIMPLE_FEATURES))
+
+    with (
+        patch(
+            "lerobot.datasets.dataset_metadata.write_info",
+            side_effect=RuntimeError("injected counter failure"),
+        ),
+        pytest.raises(RuntimeError, match="injected counter failure"),
+    ):
+        dataset.save_episode()
+
+    resumed = LeRobotDataset.resume(DUMMY_REPO_ID, root=root, transactional_writes=True)
+    try:
+        assert resumed.meta.total_episodes == 1
+        assert resumed.meta.total_frames == 3
+        assert resumed.meta.stats is not None
+    finally:
+        resumed.finalize()

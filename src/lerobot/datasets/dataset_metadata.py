@@ -33,18 +33,20 @@ from lerobot.configs import DEPTH_METER_UNIT, VideoEncoderConfig, is_depth_map
 from lerobot.utils.constants import DEFAULT_FEATURES, HF_LEROBOT_HOME, HF_LEROBOT_HUB_CACHE, LANGUAGE_COLUMNS
 from lerobot.utils.feature_utils import _validate_feature_names
 from lerobot.utils.hub import validate_dataset_subfolder
-from lerobot.utils.utils import flatten_dict
+from lerobot.utils.utils import flatten_dict, unflatten_dict
 
 from .compute_stats import aggregate_stats
 from .depth_utils import MM_PER_METRE
 from .feature_utils import canonicalize_depth_marker, create_empty_dataset_info
 from .io_utils import (
+    episode_staging_dir,
     get_file_size_in_mb,
     load_episodes,
     load_info,
     load_stats,
     load_tasks,
     write_info,
+    write_parquet_transactionally,
     write_stats,
     write_tasks,
 )
@@ -52,6 +54,7 @@ from .language import DEFAULT_TOOLS
 from .storage import DEFAULT_STORAGE_FORMAT, dataset_location
 from .utils import (
     DEFAULT_EPISODES_PATH,
+    DEFAULT_TASKS_PATH,
     MissingVersionTagError,
     check_version_compatibility,
     get_safe_version,
@@ -64,6 +67,7 @@ from .video_utils import get_video_info
 logger = logging.getLogger(__name__)
 
 CODEBASE_VERSION = "v3.0"
+logger = logging.getLogger(__name__)
 
 
 class LeRobotDatasetMetadata:
@@ -85,6 +89,7 @@ class LeRobotDatasetMetadata:
         repo_type: Literal["dataset", "bucket"] = "dataset",
         token: str | bool | None = None,
         subfolder: str | None = None,
+        transactional_writes: bool = False,
     ) -> None:
         """Load or download metadata for an existing LeRobot dataset.
 
@@ -140,6 +145,7 @@ class LeRobotDatasetMetadata:
         self.latest_episode: dict | None = None
         self._metadata_buffer: list[dict] = []
         self._metadata_buffer_size = metadata_buffer_size
+        self._transactional_writes = transactional_writes
         self._finalized = False
 
         metadata_lock = contextlib.nullcontext()
@@ -161,41 +167,113 @@ class LeRobotDatasetMetadata:
                 self._pull_from_repo(allow_patterns=meta_pattern, token=token)
                 self._load_metadata()
 
+        if self._transactional_writes:
+            self._recover_transactional_counters()
+
+    def _recover_transactional_counters(self) -> None:
+        """Finish a metadata commit interrupted before info/stats were updated."""
+        # _load_metadata skips episodes/tasks when info.json still counts zero of them, which is
+        # exactly the state after an interrupted first save: look at the files themselves.
+        if self.episodes is None and any((self.root / "meta" / "episodes").glob("*/*.parquet")):
+            self.episodes = load_episodes(self.root)
+        if self.tasks is None and (self.root / DEFAULT_TASKS_PATH).exists():
+            self.tasks = load_tasks(self.root)
+        if self.episodes is None or len(self.episodes) == 0:
+            return
+        latest_episode = self.episodes[-1]
+        committed_episodes = int(latest_episode["episode_index"]) + 1
+        committed_frames = int(latest_episode["dataset_to_index"])
+        if committed_episodes < self.info.total_episodes or committed_frames < self.info.total_frames:
+            raise RuntimeError(
+                "Dataset info is ahead of committed episode metadata; refusing automatic recovery."
+            )
+        if committed_episodes == self.info.total_episodes and committed_frames == self.info.total_frames:
+            return
+
+        logger.warning(
+            "Recovering transactional metadata counters from %s episodes and %s frames",
+            committed_episodes,
+            committed_frames,
+        )
+        episode_stats = []
+        for path in sorted((self.root / "meta" / "episodes").glob("*/*.parquet")):
+            for row in pq.read_table(path).to_pylist():
+                flattened_stats = {
+                    key.removeprefix("stats/"): np.asarray(value)
+                    for key, value in row.items()
+                    if key.startswith("stats/") and value is not None
+                }
+                episode_stats.append(unflatten_dict(flattened_stats))
+        self.stats = aggregate_stats(episode_stats) if episode_stats else None
+        if self.stats is not None:
+            write_stats(self.stats, self.root)
+        self.info.total_episodes = committed_episodes
+        self.info.total_frames = committed_frames
+        self.info.total_tasks = len(self.tasks) if self.tasks is not None else 0
+        self.info.splits = {"train": f"0:{committed_episodes}"}
+        write_info(self.info, self.root)
+
     def _flush_metadata_buffer(self) -> None:
         """Write all buffered episode metadata to parquet file."""
         if not hasattr(self, "_metadata_buffer") or len(self._metadata_buffer) == 0:
             return
 
-        combined_dict: dict[str, list] = {}
+        rows = []
+        column_names = []
         for episode_dict in self._metadata_buffer:
+            row = {}
             for key, value in episode_dict.items():
-                if key not in combined_dict:
-                    combined_dict[key] = []
+                if key not in column_names:
+                    column_names.append(key)
                 # Extract value and serialize numpy arrays
                 # because PyArrow's from_pydict function doesn't support numpy arrays
                 val = value[0] if isinstance(value, list) else value
-                combined_dict[key].append(val.tolist() if isinstance(val, np.ndarray) else val)
+                row[key] = val.tolist() if isinstance(val, np.ndarray) else val
+            rows.append(row)
+
+        schema = self._pq_writer.schema if self._pq_writer is not None else None
+        if self._transactional_writes and schema is None:
+            existing_paths = sorted((self.root / "meta" / "episodes").glob("*/*.parquet"))
+            if existing_paths:
+                schema = pq.read_schema(existing_paths[-1])
+        if schema is not None:
+            unexpected_columns = set(column_names).difference(schema.names)
+            if unexpected_columns:
+                raise ValueError(
+                    "Episode metadata contains columns absent from the existing parquet schema: "
+                    f"{sorted(unexpected_columns)}"
+                )
+            column_names = schema.names
+
+        # Streaming encoders can omit statistics for a camera when fewer than
+        # two frames reach that encoder. Keep the metadata row and represent
+        # those unavailable values as null instead of creating short columns.
+        combined_dict = {key: [row.get(key) for row in rows] for key in column_names}
 
         first_ep = self._metadata_buffer[0]
         chunk_idx = first_ep["meta/episodes/chunk_index"][0]
         file_idx = first_ep["meta/episodes/file_index"][0]
 
-        table = pa.Table.from_pydict(combined_dict)
+        table = pa.Table.from_pydict(combined_dict, schema=schema)
 
-        if not self._pq_writer:
-            path = Path(self.root / DEFAULT_EPISODES_PATH.format(chunk_index=chunk_idx, file_index=file_idx))
-            path.parent.mkdir(parents=True, exist_ok=True)
-            self._pq_writer = pq.ParquetWriter(
-                path, schema=table.schema, compression="snappy", use_dictionary=True
+        path = Path(self.root / DEFAULT_EPISODES_PATH.format(chunk_index=chunk_idx, file_index=file_idx))
+        if self._transactional_writes:
+            episode_index = first_ep["episode_index"][0]
+            write_parquet_transactionally(
+                table,
+                path,
+                episode_staging_dir(self.root, episode_index),
+                "meta",
+                append=path.exists(),
             )
         else:
-            # Column order in `combined_dict` follows the source episode dict's insertion
-            # order, which can differ between batches (e.g. episodes originally stored in
-            # different parquet shards with different column orders). Realign to the
-            # writer's established schema so `write_table` doesn't reject a reordered match.
-            table = table.select(self._pq_writer.schema.names)
+            if not self._pq_writer:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._pq_writer = pq.ParquetWriter(
+                    path, schema=table.schema, compression="snappy", use_dictionary=True
+                )
 
-        self._pq_writer.write_table(table)
+            self._pq_writer.write_table(table)
 
         self.latest_episode = self._metadata_buffer[-1]
         self._metadata_buffer.clear()
@@ -646,7 +724,9 @@ class LeRobotDatasetMetadata:
                 latest_size_in_mb = get_file_size_in_mb(Path(latest_path))
                 latest_num_frames = self.latest_episode["episode_index"][0]
 
-                av_size_per_frame = latest_size_in_mb / latest_num_frames if latest_num_frames > 0 else 0.0
+                av_size_per_frame = (
+                    latest_size_in_mb / latest_num_frames if latest_num_frames > 0 else 0.0
+                )
 
                 if latest_size_in_mb + av_size_per_frame * num_frames >= self.data_files_size_in_mb:
                     # Size limit is reached, flush buffer and prepare new parquet file
@@ -664,7 +744,7 @@ class LeRobotDatasetMetadata:
         self._metadata_buffer.append(episode_dict)
         self.latest_episode = episode_dict
 
-        if len(self._metadata_buffer) >= self._metadata_buffer_size:
+        if self._transactional_writes or len(self._metadata_buffer) >= self._metadata_buffer_size:
             self._flush_metadata_buffer()
 
     def save_episode(
@@ -836,6 +916,7 @@ class LeRobotDatasetMetadata:
         video_files_size_in_mb: int | None = None,
         *,
         subfolder: str | None = None,
+        transactional_writes: bool = False,
     ) -> "LeRobotDatasetMetadata":
         """Create metadata for a new LeRobot dataset from scratch.
 
@@ -906,5 +987,6 @@ class LeRobotDatasetMetadata:
         obj.latest_episode = None
         obj._metadata_buffer = []
         obj._metadata_buffer_size = metadata_buffer_size
+        obj._transactional_writes = transactional_writes
         obj._finalized = False
         return obj
