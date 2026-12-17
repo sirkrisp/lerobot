@@ -15,6 +15,8 @@
 # limitations under the License.
 import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +39,7 @@ def load_json(fpath: Path) -> Any:
 
 
 def write_json(data: dict, fpath: Path) -> None:
-    """Write data to a JSON file.
+    """Atomically write data to a JSON file.
 
     Creates parent directories if they don't exist.
 
@@ -46,8 +48,22 @@ def write_json(data: dict, fpath: Path) -> None:
         fpath (Path): The path to the output JSON file.
     """
     fpath.parent.mkdir(exist_ok=True, parents=True)
-    with open(fpath, "w") as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{fpath.name}.", suffix=".tmp", dir=fpath.parent)
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary_path, fpath)
+        directory_fd = os.open(fpath.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except BaseException:
+        temporary_path.unlink(missing_ok=True)
+        raise
 
 
 def write_video(video_path: str | Path, stacked_frames: list, fps: int) -> None:

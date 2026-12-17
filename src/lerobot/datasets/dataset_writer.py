@@ -49,10 +49,15 @@ from .feature_utils import (
 )
 from .image_writer import AsyncImageWriter, write_image
 from .io_utils import (
+    TRANSACTION_STAGING_DIR,
+    commit_staged_file,
     embed_images,
+    episode_staging_dir,
     get_file_size_in_mb,
     load_episodes,
+    recover_transaction_staging,
     write_info,
+    write_parquet_transactionally,
 )
 from .utils import (
     DEFAULT_DEPTH_PATH,
@@ -115,6 +120,7 @@ class DatasetWriter:
         batch_encoding_size: int,
         streaming_encoder: StreamingVideoEncoder | None = None,
         initial_frames: int = 0,
+        transactional_writes: bool = False,
     ):
         """Initialize the writer with metadata, codec, and encoder config.
 
@@ -142,6 +148,17 @@ class DatasetWriter:
         self._encoder_threads = encoder_threads
         self._batch_encoding_size = batch_encoding_size
         self._streaming_encoder = streaming_encoder
+        self._transactional_writes = transactional_writes
+        if transactional_writes and batch_encoding_size != 1:
+            raise ValueError("Transactional writes require batch_encoding_size=1")
+        staging_root = self._root / TRANSACTION_STAGING_DIR
+        if transactional_writes and staging_root.exists():
+            committed_episode_indices = (
+                {int(episode["episode_index"]) for episode in self._meta.episodes}
+                if self._meta.episodes is not None
+                else set()
+            )
+            recover_transaction_staging(self._root, committed_episode_indices)
 
         # Writer state
         self.image_writer: AsyncImageWriter | None = None
@@ -359,6 +376,10 @@ class DatasetWriter:
 
         # `meta.save_episode` need to be executed after encoding the videos
         self._meta.save_episode(episode_index, episode_length, episode_tasks, ep_stats, ep_metadata)
+        if self._transactional_writes:
+            shutil.rmtree(episode_staging_dir(self._root, episode_index), ignore_errors=True)
+            with contextlib.suppress(OSError):
+                (self._root / TRANSACTION_STAGING_DIR).rmdir()
 
         if has_video_keys and use_batched_encoding:
             self._episodes_since_last_encoding += 1
@@ -460,14 +481,22 @@ class DatasetWriter:
         ep_dict["data/file_index"] = file_idx
 
         path = self._root / self._meta.data_path.format(chunk_index=chunk_idx, file_index=file_idx)
-        path.parent.mkdir(parents=True, exist_ok=True)
-
         table = ep_dataset.with_format("arrow")[:]
-        if not self._pq_writer:
-            self._pq_writer = pq.ParquetWriter(
-                path, schema=table.schema, compression="snappy", use_dictionary=True
+        if self._transactional_writes:
+            write_parquet_transactionally(
+                table,
+                path,
+                episode_staging_dir(self._root, int(episode_buffer["episode_index"][0])),
+                "data",
+                append=path.exists(),
             )
-        self._pq_writer.write_table(table)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not self._pq_writer:
+                self._pq_writer = pq.ParquetWriter(
+                    path, schema=table.schema, compression="snappy", use_dictionary=True
+                )
+            self._pq_writer.write_table(table)
 
         metadata = {
             "data/chunk_index": chunk_idx,
@@ -512,7 +541,16 @@ class DatasetWriter:
                 video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
             )
             new_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(ep_path), str(new_path))
+            if self._transactional_writes:
+                transaction_dir = episode_staging_dir(self._root, episode_index)
+                staged_path = transaction_dir / "new" / "videos" / video_key / new_path.name
+                staged_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(ep_path), staged_path)
+                if get_video_duration_in_s(staged_path) != ep_duration_in_s:
+                    raise RuntimeError(f"Staged video validation failed for {staged_path}")
+                commit_staged_file(staged_path, new_path, transaction_dir)
+            else:
+                shutil.move(str(ep_path), str(new_path))
         else:
             latest_ep = self._meta.latest_episode
             chunk_idx = latest_ep[f"videos/{video_key}/chunk_index"][0]
@@ -530,13 +568,32 @@ class DatasetWriter:
                     video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
                 )
                 new_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(ep_path), str(new_path))
+                if self._transactional_writes:
+                    transaction_dir = episode_staging_dir(self._root, episode_index)
+                    staged_path = transaction_dir / "new" / "videos" / video_key / new_path.name
+                    staged_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(ep_path), staged_path)
+                    if get_video_duration_in_s(staged_path) != ep_duration_in_s:
+                        raise RuntimeError(f"Staged video validation failed for {staged_path}")
+                    commit_staged_file(staged_path, new_path, transaction_dir)
+                else:
+                    shutil.move(str(ep_path), str(new_path))
                 latest_duration_in_s = 0.0
             else:
-                concatenate_video_files(
-                    [latest_path, ep_path],
-                    latest_path,
-                )
+                if self._transactional_writes:
+                    transaction_dir = episode_staging_dir(self._root, episode_index)
+                    staged_path = transaction_dir / "new" / "videos" / video_key / latest_path.name
+                    concatenate_video_files([latest_path, ep_path], staged_path)
+                    staged_duration = get_video_duration_in_s(staged_path)
+                    expected_duration = latest_duration_in_s + ep_duration_in_s
+                    if abs(staged_duration - expected_duration) > 1 / self._meta.fps:
+                        raise RuntimeError(f"Staged video validation failed for {staged_path}")
+                    commit_staged_file(staged_path, latest_path, transaction_dir)
+                else:
+                    concatenate_video_files(
+                        [latest_path, ep_path],
+                        latest_path,
+                    )
 
         # Remove temporary directory
         shutil.rmtree(str(ep_path.parent))

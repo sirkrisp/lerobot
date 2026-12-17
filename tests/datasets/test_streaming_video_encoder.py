@@ -495,6 +495,47 @@ class TestStreamingEncoderIntegration:
 
         dataset.finalize()
 
+    def test_transactional_streaming_publishes_one_valid_packed_video(self, tmp_path):
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+        features = {
+            "observation.images.cam": {
+                "dtype": "video",
+                "shape": (64, 96, 3),
+                "names": ["height", "width", "channels"],
+            },
+            "action": {"dtype": "float32", "shape": (2,), "names": ["j1", "j2"]},
+        }
+        root = tmp_path / "transactional_streaming"
+        dataset = LeRobotDataset.create(
+            repo_id="test/transactional-streaming",
+            fps=30,
+            features=features,
+            root=root,
+            use_videos=True,
+            streaming_encoding=True,
+            transactional_writes=True,
+        )
+
+        episode_lengths = (1, 4)
+        for episode_length in episode_lengths:
+            for _ in range(episode_length):
+                dataset.add_frame(
+                    {
+                        "observation.images.cam": np.random.randint(0, 255, (64, 96, 3), dtype=np.uint8),
+                        "action": np.random.randn(2).astype(np.float32),
+                        "task": "test task",
+                    }
+                )
+            dataset.save_episode()
+        dataset.finalize()
+
+        video_paths = sorted((root / "videos" / "observation.images.cam").rglob("*.mp4"))
+        assert len(video_paths) == 1
+        with av.open(str(video_paths[0])) as container:
+            assert sum(1 for _ in container.decode(video=0)) == sum(episode_lengths)
+        assert not (root / ".lerobot-staging").exists()
+
     def test_streaming_disabled_creates_pngs(self, tmp_path):
         """Test that disabling streaming encoding falls back to PNG path."""
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
